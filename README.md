@@ -25,6 +25,10 @@ Capabilities:
   - Radio sites from the Cal OES FIRENET and CESRS relay layers, the USFS
     communications-site layer, and the operator's own rows, with county and
     ground elevation.
+  - Every NOAA Weather Radio transmitter in the country, from the NWS station
+    feed: seven nets ("WX 162.550"), one per frequency, each on the mountains
+    that broadcast it, with the callsign, forecast office, power and the
+    counties its SAME alerts cover. Receive only, and the tone line says so.
   - The nets on each site, with the tone that opens that repeater, as Hz and, on
     a California site, as the California tone number ("Tone 8 (103.5)"). Outside
     California a site shows the Hz alone, because each plan numbers its tones

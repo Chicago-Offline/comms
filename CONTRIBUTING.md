@@ -62,9 +62,11 @@ adb push local.json /sdcard/atak/tools/comms/local.json
 ```
 
 Restart ATAK and your sites are on the map. The builder fetches the public GIS
-layers itself, so what you see is the whole catalog plus your rows — not an
-island. There is also an unexposed `comms_base_url` preference if you would
-rather serve a catalog from your own host.
+layers and the NWS weather-radio feed itself, so what you see is the whole catalog
+plus your rows — not an island. The first build looks up county and elevation
+for every site and takes several minutes; after that the lookups are cached under
+`~/.cache/takwerx-comms/`. There is also an unexposed `comms_base_url` preference
+if you would rather serve a catalog from your own host.
 
 ### Where row files live
 
