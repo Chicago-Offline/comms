@@ -68,6 +68,17 @@ for every site and takes several minutes; after that the lookups are cached unde
 `~/.cache/takwerx-comms/`. There is also an unexposed `comms_base_url` preference
 if you would rather serve a catalog from your own host.
 
+### NOAA Weather Radio footprints
+
+Each weather-radio channel in the catalog carries `url`, the NWS station page with
+its coverage map, and — when the builder is run with `--coverage DIR` — `coverage`,
+the path of that map as GeoJSON beside the catalog (`coverage/KWO39.geojson`).
+They are NWS's own modelled reception footprints, simplified to 250 m, about
+70 KB each; a thousand of them do not fit in `catalog.json`, so they are one file
+per callsign for a client to fetch when a site asks for its map and keep.
+`--coverage-states IL,CA` limits which are produced. The plugin does not draw
+them yet.
+
 ### Where row files live
 
 Public row files go in `tools/rows/<st>-<what>.csv` — for example

@@ -28,6 +28,8 @@ Usage:
     ./build_comms_catalog.py --out ../app/src/main/assets/catalog.json
     ./build_comms_catalog.py --dry-run                 # fetch, parse, report only
     ./build_comms_catalog.py --out catalog.json --upload   # and rclone to R2
+    ./build_comms_catalog.py --out catalog.json --coverage coverage --coverage-states IL,CA
+                                                       # and the NWR footprints beside it
 
 Network fetches are cached under
 ~/.cache/takwerx-comms/ ; --refresh throws the cache away.
@@ -38,14 +40,17 @@ import concurrent.futures
 import csv
 import datetime
 import hashlib
+import io
 import json
 import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import urllib.parse
+import zipfile
 
 REMOTE = "r2:mapdepot/comms"
 UA = "Comms-catalog/0.1 (takwerx)"
@@ -67,6 +72,10 @@ USFS_SITES = "https://apps.fs.usda.gov/arcx/rest/services/EDW/EDW_SpecialUsesCom
 # the counties its SAME alerts cover. US government work, so public domain.
 NWR_FEED = "https://www.weather.gov/source/nwr/JS/ccl-data.js"
 NWR_LISTING = "https://www.weather.gov/nwr/station_listing"
+NWR_SITE_PAGE = "https://www.weather.gov/nwr/sites?site=%s"
+# One ESRI shapefile per transmitter: the modelled reception footprint NWS draws on
+# the station page, WGS84, a single multipolygon with the terrain shadows as holes.
+NWR_SHAPE = "https://www.weather.gov/source/nwr/shape/%s.zip"
 EPQS = "https://epqs.nationalmap.gov/v1/json"
 TIGER_COUNTY = "https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/State_County/MapServer/1"
 
@@ -195,6 +204,168 @@ def arcgis_all(layer, where="1=1", fields="*", refresh=False):
         if not d.get("exceededTransferLimit") or not feats:
             return out
         offset += len(feats)
+
+
+# ---- NOAA Weather Radio coverage footprints --------------------------------------------
+# The footprint NWS draws on a station page, as GeoJSON beside the catalog. A thousand
+# of them at full resolution are 180 MB, so they are not in catalog.json and never
+# will be: they are one file per callsign, for a plugin to fetch the first time a site
+# asks for its map and keep, since the model behind them is redrawn rarely if ever.
+# Simplified lightly -- 250 m is invisible at the zoom a 40-mile footprint is looked
+# at -- and the terrain shadows smaller than a couple of square kilometres dropped.
+
+COVERAGE_TOLERANCE_M = 250
+COVERAGE_MIN_RING_KM2 = 2.0
+
+
+def shp_rings(data):
+    """Every ring of every polygon record in a .shp, as [(lon, lat), ...] lists."""
+    rings, off = [], 100
+    while off + 8 <= len(data):
+        _num, ln = struct.unpack(">ii", data[off:off + 8])
+        rec = data[off + 8:off + 8 + ln * 2]
+        off += 8 + ln * 2
+        if len(rec) < 4 or struct.unpack("<i", rec[:4])[0] not in (5, 15, 25):
+            continue
+        n_parts, n_pts = struct.unpack("<ii", rec[36:44])
+        parts = struct.unpack("<%di" % n_parts, rec[44:44 + 4 * n_parts]) + (n_pts,)
+        flat = struct.unpack("<%dd" % (2 * n_pts), rec[44 + 4 * n_parts:44 + 4 * n_parts + 16 * n_pts])
+        pts = list(zip(flat[0::2], flat[1::2]))
+        for i in range(n_parts):
+            rings.append(pts[parts[i]:parts[i + 1]])
+    return rings
+
+
+def ring_area_km2(ring):
+    """Signed area, km²: negative for a shapefile's clockwise outer ring."""
+    lat0 = sum(p[1] for p in ring) / len(ring)
+    kx, ky = 111.32 * math.cos(math.radians(lat0)), 110.57
+    a = 0.0
+    for (x1, y1), (x2, y2) in zip(ring, ring[1:] + ring[:1]):
+        a += x1 * kx * y2 * ky - x2 * kx * y1 * ky
+    return a / 2
+
+
+def simplify(ring, tol_deg):
+    """Douglas-Peucker, iterative; the first and last points are kept."""
+    if len(ring) < 4 or tol_deg <= 0:
+        return ring
+
+    def dist(p, a, b):
+        (x, y), (x1, y1), (x2, y2) = p, a, b
+        dx, dy = x2 - x1, y2 - y1
+        if dx == 0 and dy == 0:
+            return math.hypot(x - x1, y - y1)
+        t = max(0.0, min(1.0, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)))
+        return math.hypot(x - x1 - t * dx, y - y1 - t * dy)
+
+    keep = [False] * len(ring)
+    keep[0] = keep[-1] = True
+    stack = [(0, len(ring) - 1)]
+    while stack:
+        i, j = stack.pop()
+        far, at = 0.0, -1
+        for k in range(i + 1, j):
+            d = dist(ring[k], ring[i], ring[j])
+            if d > far:
+                far, at = d, k
+        if far > tol_deg:
+            keep[at] = True
+            stack += [(i, at), (at, j)]
+    return [p for p, k in zip(ring, keep) if k]
+
+
+def point_in_ring(p, ring):
+    x, y = p
+    inside = False
+    for (x1, y1), (x2, y2) in zip(ring, ring[1:] + ring[:1]):
+        if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / (y2 - y1) + x1:
+            inside = not inside
+    return inside
+
+
+def footprint_geojson(callsign, shp, dated):
+    """
+    The shapefile's rings as one GeoJSON MultiPolygon, holes inside their outers.
+
+    A shapefile winds outer rings clockwise and holes the other way and leaves the
+    pairing to the reader; GeoJSON wants each polygon as its outer ring followed by
+    its holes, outer counter-clockwise. A hole belongs to the smallest outer ring
+    that contains its first point.
+    """
+    tol_deg = COVERAGE_TOLERANCE_M / 1000.0 / 110.57
+    outers, holes = [], []
+    for ring in shp_rings(shp):
+        a = ring_area_km2(ring)
+        if abs(a) < COVERAGE_MIN_RING_KM2:
+            continue
+        s = simplify(ring, tol_deg)
+        if len(s) < 4:
+            continue
+        s = [[round(x, 4), round(y, 4)] for x, y in s]
+        if s[0] != s[-1]:
+            s.append(s[0])
+        (outers if a < 0 else holes).append((abs(a), s))
+    outers.sort(key=lambda t: t[0])
+    polys = [[list(reversed(ring))] for _a, ring in outers]
+    for _a, hole in holes:
+        for i, (_oa, outer) in enumerate(outers):
+            if point_in_ring(hole[0], outer):
+                polys[i].append(list(reversed(hole)))
+                break
+    lons = [x for _a, r in outers for x, _y in r]
+    lats = [y for _a, r in outers for _x, y in r]
+    return S(type="Feature",
+             properties=S(callsign=callsign, source="NWS NOAA Weather Radio propagation footprint",
+                          url=NWR_SITE_PAGE % callsign, dated=dated,
+                          simplified_m=COVERAGE_TOLERANCE_M, min_ring_km2=COVERAGE_MIN_RING_KM2),
+             bbox=[min(lons), min(lats), max(lons), max(lats)] if lons else None,
+             geometry=S(type="MultiPolygon", coordinates=polys))
+
+
+def write_coverage(callsigns, out_dir, refresh=False):
+    """One GeoJSON per callsign under out_dir, and an index of what is there."""
+    os.makedirs(out_dir, exist_ok=True)
+
+    def fetch(cs):
+        url = NWR_SHAPE % cs
+        try:
+            return cs, cached(url, lambda: get(url), refresh, binary=True)
+        except Exception as e:  # noqa: BLE001
+            return cs, e
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=LOOKUP_THREADS) as pool:
+        fetched = list(pool.map(fetch, sorted(set(callsigns))))
+    index, missing = {}, []
+    for cs, blob in fetched:
+        if isinstance(blob, Exception):
+            missing.append(cs)
+            continue
+        try:
+            z = zipfile.ZipFile(io.BytesIO(blob))
+            shp_name = next(n for n in z.namelist() if n.lower().endswith(".shp"))
+        except Exception:  # noqa: BLE001
+            missing.append(cs)
+            continue
+        # G_IL_Chicago_KWO39_241104.shp: the date the footprint was drawn.
+        m = re.search(r"_(\d{2})(\d{2})(\d{2})\.shp$", shp_name)
+        dated = "20%s-%s-%s" % m.groups() if m else ""
+        feature = footprint_geojson(cs, z.read(shp_name), dated)
+        if not feature["geometry"]["coordinates"]:
+            missing.append(cs)
+            continue
+        path = os.path.join(out_dir, cs + ".geojson")
+        with open(path, "w") as f:
+            json.dump(feature, f, separators=(",", ":"))
+        index[cs] = S(file=cs + ".geojson", dated=dated, bbox=feature["bbox"],
+                      bytes=os.path.getsize(path))
+    with open(os.path.join(out_dir, "index.json"), "w") as f:
+        json.dump(S(source=NWR_LISTING, simplified_m=COVERAGE_TOLERANCE_M,
+                    min_ring_km2=COVERAGE_MIN_RING_KM2, footprints=index), f, separators=(",", ":"))
+    total = sum(v["bytes"] for v in index.values())
+    print("coverage: %d footprints written to %s (%d KB)" % (len(index), out_dir, total // 1024))
+    if missing:
+        print("  %d callsigns with no usable footprint: %s" % (len(missing), " ".join(missing)), file=sys.stderr)
 
 
 # ---- sites ------------------------------------------------------------------------------
@@ -854,7 +1025,29 @@ def build(args):
     nwr = json.loads(nwr_js[nwr_js.index("["):nwr_js.rindex("]") + 1])
     print("%s: %d" % (title, len(nwr)))
     sources.append(S(id="nwr", title=title, url=NWR_LISTING, as_of=today, kind="sites+channels"))
+
+    def tidy(n):
+        n = re.sub(r"\bMtn\b\.?", "Mountain", n)
+        n = re.sub(r"\bMt\b\.?", "Mount", n)
+        n = re.sub(r"\s+", " ", n).strip()
+        return title_case(n) if n.isupper() else n
+
+    # Two transmitters on one tower are one site with two nets: "Monterey" and
+    # "Monterey Marine" both stand on Mount Umunhum. The shortest name at a position
+    # is the site's and the other station's name goes to its channel's notes.
+    tower = {}
+    for t in nwr:
+        try:
+            key = (round(float(t.get("lat") or ""), 3), round(float(t.get("lon") or ""), 3))
+        except ValueError:
+            continue
+        name = tidy((t.get("sitename") or t.get("siteloc") or "").strip())
+        if name and (key not in tower or len(name) < len(tower[key])):
+            tower[key] = name
+
     nwr_skipped = 0
+    nwr_callsigns = []
+    coverage_states = {s.strip().upper() for s in (args.coverage_states or "").split(",") if s.strip()}
     for t in nwr:
         lat, lon, freq = (t.get("lat") or "").strip(), (t.get("lon") or "").strip(), (t.get("freq") or "").strip()
         st = (t.get("sitestate") or "").strip().upper()
@@ -867,25 +1060,22 @@ def build(args):
                            rx_tone=None, tx_tone="broadcast, receive only", band="N", power="H", mode="A",
                            config="Base", usage="", remarks="NOAA Weather Radio All Hazards", portable=False)
             nets.append(by_id[net])
-        # "Mt. Lukens/Tujunga" is a mountain and the town it is known by; the mountain
-        # is the site. A county-only location ("Riverside County") is kept whole. The
-        # feed abbreviates and once shouts; the plugin spells out "Mtn" but not "Mtn.".
-        name = (t.get("siteloc") or t.get("sitename") or "").strip()
-        name = re.split(r"\s*/\s*", name)[0].strip() or name
-        name = re.sub(r"\bMtn\b\.?", "Mountain", name)
-        name = re.sub(r"\bMt\b\.?", "Mount", name)
-        name = re.sub(r"\s+", " ", name).strip()
-        if name.isupper():
-            name = title_case(name)
+        # The site is the station's name -- "Chicago", "Quad Cities" -- which is how
+        # NWS lists it everywhere (weather.gov/nwr/states_dyn) and how it is known.
+        # The feed's location field is where the transmitter stands and goes to the
+        # notes; it is not always right (KWO39 "Chicago" is listed at "Wood Dale" with
+        # the Willis Tower's coordinates), so it is kept beside the name, not instead
+        # of it. A weather transmitter on a mountain this catalog already has keeps
+        # the mountain's name, because that source outranks this one.
+        station = tidy((t.get("sitename") or t.get("siteloc") or "").strip())
+        name = tower[(round(float(lat), 3), round(float(lon), 3))]
         site = sites.add(name, float(lat), float(lon), st, manager="NOAA", source=title, priority=6)
         notes = []
-        # The station is named for the place it serves and the site for where the
-        # transmitter stands, and the feed does not always agree with itself: KWO39
-        # "Chicago" is listed at "Wood Dale" with the Willis Tower's coordinates. Both
-        # names on the line let an operator see the disagreement rather than inherit it.
-        station = (t.get("sitename") or "").strip()
-        if station and norm_name(station) != norm_name(name):
+        if norm_name(station) != norm_name(name):
             notes.append("station " + station)
+        where = tidy((t.get("siteloc") or "").strip())
+        if where and norm_name(where) != norm_name(name):
+            notes.append("at " + where)
         wfo = (t.get("wfo") or "").split("|")[0].strip()
         if wfo:
             notes.append("WFO " + wfo)
@@ -903,11 +1093,24 @@ def build(args):
                 counties.append(label)
         if counties:
             notes.append("SAME: " + ", ".join(counties))
-        channels.append(S(site=site, net=net, callsign=(t.get("callsign") or "").strip().upper(),
-                          tx_tone=None, tx_tone_num=None, rx_tone=None, rx_tone_num=None,
-                          notes=" · ".join(notes), source=title, as_of=today))
+        callsign = (t.get("callsign") or "").strip().upper()
+        # Where NWS describes this transmitter, with its coverage map; and where the
+        # builder puts that map beside the catalog when it is asked to (--coverage).
+        # Neither is shown by the plugin yet; they are here for it, and for anyone
+        # else reading the catalog.
+        ch = S(site=site, net=net, callsign=callsign,
+               tx_tone=None, tx_tone_num=None, rx_tone=None, rx_tone_num=None,
+               notes=" · ".join(notes), source=title, as_of=today)
+        if callsign:
+            ch["url"] = NWR_SITE_PAGE % callsign
+            if args.coverage and (not coverage_states or st in coverage_states):
+                ch["coverage"] = "coverage/%s.geojson" % callsign
+                nwr_callsigns.append(callsign)
+        channels.append(ch)
     if nwr_skipped:
         print("  %d NWR transmitters skipped: no position, frequency or state" % nwr_skipped)
+    if args.coverage:
+        write_coverage(nwr_callsigns, args.coverage, args.refresh)
 
     # ---- the operator's rows -------------------------------------------------------------
     # sites.csv beside this script, plus anything named with --rows. A row file may
@@ -1282,8 +1485,9 @@ def build(args):
         s["label"] = spell_out(re.sub(r"\s*\([^)]*\)$", "", s["name"]).strip() or s["name"])
         # Group on the normalized form: one source writes Strawberry Pk and another
         # Strawberry Peak, and they are one name for the purpose of telling two
-        # mountains apart.
-        bare.setdefault(norm_name(s["label"]), []).append(s)
+        # mountains apart. Within a state, because the pane filters by state and a
+        # Springfield in Missouri says nothing about the one in Illinois.
+        bare.setdefault((s["st"], norm_name(s["label"])), []).append(s)
     for _key, group in bare.items():
         if len(group) < 2:
             continue
@@ -1348,6 +1552,11 @@ def main():
     ap.add_argument("--same-site", metavar="TXT", default="",
                     help="names that are one site, '<name> = <name>' per line (default: "
                          "comms-site-aliases.txt beside the first --rows file)")
+    ap.add_argument("--coverage", metavar="DIR", default="",
+                    help="also write the NOAA Weather Radio coverage footprints, one GeoJSON per "
+                         "callsign, to DIR (served beside the catalog as coverage/)")
+    ap.add_argument("--coverage-states", metavar="ST,ST", default="",
+                    help="only footprints for transmitters in these states (default: all)")
     args = ap.parse_args()
     if not args.out and not args.dry_run:
         ap.error("--out or --dry-run")
@@ -1371,6 +1580,9 @@ def main():
             raise SystemExit("rclone not found")
         subprocess.run(["rclone", "copyto", args.out, REMOTE + "/catalog.json"], check=True)
         print("uploaded to %s/catalog.json" % REMOTE)
+        if args.coverage:
+            subprocess.run(["rclone", "copy", args.coverage, REMOTE + "/coverage"], check=True)
+            print("uploaded %s to %s/coverage" % (args.coverage, REMOTE))
 
 
 if __name__ == "__main__":
