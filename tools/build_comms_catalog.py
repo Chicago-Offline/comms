@@ -879,6 +879,13 @@ def build(args):
             name = title_case(name)
         site = sites.add(name, float(lat), float(lon), st, manager="NOAA", source=title, priority=6)
         notes = []
+        # The station is named for the place it serves and the site for where the
+        # transmitter stands, and the feed does not always agree with itself: KWO39
+        # "Chicago" is listed at "Wood Dale" with the Willis Tower's coordinates. Both
+        # names on the line let an operator see the disagreement rather than inherit it.
+        station = (t.get("sitename") or "").strip()
+        if station and norm_name(station) != norm_name(name):
+            notes.append("station " + station)
         wfo = (t.get("wfo") or "").split("|")[0].strip()
         if wfo:
             notes.append("WFO " + wfo)
