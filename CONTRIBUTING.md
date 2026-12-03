@@ -62,15 +62,24 @@ adb push local.json /sdcard/atak/tools/comms/local.json
 ```
 
 Restart ATAK and your sites are on the map. The builder fetches the public GIS
-layers itself, so what you see is the whole catalog plus your rows — not an
-island. There is also an unexposed `comms_base_url` preference if you would
-rather serve a catalog from your own host.
+layers and the NWS weather-radio feed itself, so what you see is the whole catalog
+plus your rows — not an island. The first build looks up county and elevation
+for every site and takes several minutes; after that the lookups are cached under
+`~/.cache/takwerx-comms/`. There is also an unexposed `comms_base_url` preference
+if you would rather serve a catalog from your own host.
 
 ### Where row files live
 
 Public row files go in `tools/rows/<st>-<what>.csv` — for example
 `tools/rows/pa-auxcomm.csv` — and the builder picks them up. A data contribution
 is a pull request with one CSV in it.
+
+`tools/rows/ssrf-lite.csv` is generated, not written: `tools/ssrf_lite_to_rows.py`
+turns the [SSRF-Lite](https://github.com/Chicago-Offline/ssrf-lite) reference
+library — repeaters with coordinates, amateur and GMRS by default — into Comms
+rows, swapping the station's view into the mobile's on the way. Fix the data in
+SSRF-Lite and regenerate (`python3 tools/ssrf_lite_to_rows.py --ssrf ../ssrf-lite`;
+needs PyYAML) rather than editing the CSV.
 
 Some source material cannot be committed here: California's Region 5 radio guide
 is CUI, so the catalog TAKWERX publishes is built partly from files that stay off
